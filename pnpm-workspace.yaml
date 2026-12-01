@@ -42,8 +42,9 @@ minimumReleaseAgeExclude:
   - zod@4.6.6
   - '@azure/msal-node@7.1.0'
   - minimatch@11.0.1
-  - glob@14.0.2
+  - glob@13.0.7 || 14.0.2 || 14.0.6
   - fast-xml-parser@5.11.3
+  - cross-spawn@7.1.0
 overrides:
   form-data@>=4.0.0 <4.0.6: ">=4.0.6"
   hono@<4.12.25: ">=4.12.25"

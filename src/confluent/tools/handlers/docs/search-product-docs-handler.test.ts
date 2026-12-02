@@ -106,7 +106,7 @@ describe("search-product-docs-handler.ts", () => {
         ).rejects.toThrow();
       });
 
-      it("should fetch all three sources in parallel and merge round-robin", async () => {
+      it("should fetch all three sources in parallel and merge them by rank", async () => {
         setupAllSources({
           swiftype: {
             records: {
@@ -182,7 +182,7 @@ describe("search-product-docs-handler.ts", () => {
         expect(parsed.warnings).toEqual([]);
       });
 
-      it("should drop URLs outside the allowlist and bucket allowed cross-source URLs by hostname", async () => {
+      it("should drop URLs outside the allowlist and label each result with its URL hostname", async () => {
         setupAllSources({
           swiftype: {
             records: {
@@ -212,18 +212,18 @@ describe("search-product-docs-handler.ts", () => {
           results: Array<{ url: string; source: string }>;
         };
 
-        // example.com + http:// dropped; the Swiftype-returned developer URL
-        // is bucketed as developer (not as docs).
+        // example.com + http:// dropped; the source is the URL's hostname, so
+        // the Swiftype-returned developer URL is labeled developer (not docs).
         expect(
           parsed.results.map((r) => ({ url: r.url, source: r.source })),
         ).toEqual([
           {
-            url: "https://docs.confluent.io/ok.html",
-            source: "docs.confluent.io",
-          },
-          {
             url: "https://developer.confluent.io/x.html",
             source: "developer.confluent.io",
+          },
+          {
+            url: "https://docs.confluent.io/ok.html",
+            source: "docs.confluent.io",
           },
         ]);
       });
@@ -252,7 +252,7 @@ describe("search-product-docs-handler.ts", () => {
         expect(parsed.results[0]!.url).toBe(sharedUrl);
       });
 
-      it("should respect the requested limit when interleaving", async () => {
+      it("should respect the requested limit when merging", async () => {
         setupAllSources({
           swiftype: {
             records: {
@@ -283,7 +283,7 @@ describe("search-product-docs-handler.ts", () => {
         expect(parsed.results).toHaveLength(3);
       });
 
-      it("should follow the docs/dev/dev/docs/support pickup pattern when docs has surplus", async () => {
+      it("should rank by reciprocal rank fusion, boosting URLs that several sources return", async () => {
         setupAllSources({
           swiftype: {
             records: {
@@ -298,6 +298,7 @@ describe("search-product-docs-handler.ts", () => {
             tutorial: {
               items: [
                 { title: "V0", url: "https://developer.confluent.io/v0/" },
+                { title: "D2", url: "https://docs.confluent.io/d2.html" },
                 { title: "V1", url: "https://developer.confluent.io/v1/" },
               ],
             },
@@ -320,16 +321,75 @@ describe("search-product-docs-handler.ts", () => {
           results: Array<{ title: string }>;
         };
 
-        // Pattern [docs, dev, dev, docs, support] cycle 1 takes 5 slots
-        // (D0, V0, V1, D1, S0); cycle 2 fills the last with D2.
+        // D2 is rank 3 + rank 2, so it leads. The rank-1 hits tie and keep
+        // the source order docs, developer, support.
         expect(parsed.results.map((r) => r.title)).toEqual([
+          "D2",
           "D0",
           "V0",
-          "V1",
-          "D1",
           "S0",
-          "D2",
+          "D1",
+          "V1",
         ]);
+      });
+
+      it("should order developer.confluent.io hits by score across content types", async () => {
+        setupAllSources({
+          developer: {
+            tutorial: {
+              items: [
+                {
+                  title: "Hub",
+                  url: "https://developer.confluent.io/tutorials/",
+                  _score: 4.4,
+                },
+              ],
+            },
+            course: {
+              items: [
+                {
+                  title: "Course",
+                  url: "https://developer.confluent.io/courses/x/",
+                  _score: 45.1,
+                },
+              ],
+            },
+          },
+        });
+
+        const result = await handler.handle(runtime, { query: "x" });
+        const parsed = JSON.parse(getText(result)) as {
+          results: Array<{ title: string }>;
+        };
+
+        expect(parsed.results.map((r) => r.title)).toEqual(["Course", "Hub"]);
+      });
+
+      it("should decode numeric entities and drop icon glyphs in descriptions", async () => {
+        setupAllSources({
+          swiftype: {
+            records: {
+              page: [
+                {
+                  title: "T",
+                  url: "https://docs.confluent.io/t.html",
+                  highlight: {
+                    body: "Statements (sql&#x2F;v1) &#169; Tables\uf0c1 A table",
+                  },
+                },
+              ],
+            },
+          },
+        });
+
+        const result = await handler.handle(runtime, { query: "x" });
+        const parsed = JSON.parse(getText(result)) as {
+          results: Array<{ description: string }>;
+        };
+
+        expect(parsed.results[0]!.description).toBe(
+          "Statements (sql/v1) © Tables A table",
+        );
       });
 
       it("should return an empty result set with a friendly message when all sources return no hits", async () => {
@@ -475,52 +535,55 @@ describe("search-product-docs-handler.ts", () => {
         expect(parsed.warnings).toEqual([]);
       });
 
-      it("should re-read the engine key and retry once when Swiftype rejects it with 402", async () => {
-        const docsHit = {
-          title: "Kafka Quick Start",
-          url: "https://docs.confluent.io/platform/quickstart.html",
-          body: "Get started with Kafka",
-        };
-        let keyPageReads = 0;
-        fetchSpy.mockImplementation(async (input) => {
-          const url = String(input);
-          if (url === SWIFTYPE_KEY_PAGE_URL) {
-            keyPageReads += 1;
-            // The docs site rotated its engine between the two reads.
-            return htmlResponse(
-              keyPageHtml(keyPageReads === 1 ? "StaleKey" : "FreshKey"),
-            );
-          }
-          if (url.startsWith(SWIFTYPE_URL_PREFIX)) {
-            const engineKey = new URL(url).searchParams.get("engine_key");
-            return engineKey === "FreshKey"
-              ? jsonResponse({ records: { page: [docsHit] } })
-              : jsonResponse(
-                  { error: "API access for your account has been disabled." },
-                  402,
-                );
-          }
-          return jsonResponse({});
-        });
+      it.each([401, 402, 404])(
+        "should re-read the engine key and retry once when Swiftype rejects it with %i",
+        async (status) => {
+          const docsHit = {
+            title: "Kafka Quick Start",
+            url: "https://docs.confluent.io/platform/quickstart.html",
+            body: "Get started with Kafka",
+          };
+          let keyPageReads = 0;
+          fetchSpy.mockImplementation(async (input) => {
+            const url = String(input);
+            if (url === SWIFTYPE_KEY_PAGE_URL) {
+              keyPageReads += 1;
+              // The docs site rotated its engine between the two reads.
+              return htmlResponse(
+                keyPageHtml(keyPageReads === 1 ? "StaleKey" : "FreshKey"),
+              );
+            }
+            if (url.startsWith(SWIFTYPE_URL_PREFIX)) {
+              const engineKey = new URL(url).searchParams.get("engine_key");
+              return engineKey === "FreshKey"
+                ? jsonResponse({ records: { page: [docsHit] } })
+                : jsonResponse(
+                    { error: "API access for your account has been disabled." },
+                    status,
+                  );
+            }
+            return jsonResponse({});
+          });
 
-        const result = await handler.handle(runtime, {
-          query: "kafka",
-          limit: 5,
-        });
+          const result = await handler.handle(runtime, {
+            query: "kafka",
+            limit: 5,
+          });
 
-        const parsed = JSON.parse(getText(result)) as {
-          results: Array<{ url: string }>;
-          warnings: string[];
-        };
-        expect(parsed.warnings).toEqual([]);
-        expect(parsed.results.map((r) => r.url)).toEqual([docsHit.url]);
-        expect(keyPageReads).toBe(2);
-        const swiftypeKeys = fetchSpy.mock.calls
-          .map(([input]) => String(input))
-          .filter((url) => url.startsWith(SWIFTYPE_URL_PREFIX))
-          .map((url) => new URL(url).searchParams.get("engine_key"));
-        expect(swiftypeKeys).toEqual(["StaleKey", "FreshKey"]);
-      });
+          const parsed = JSON.parse(getText(result)) as {
+            results: Array<{ url: string }>;
+            warnings: string[];
+          };
+          expect(parsed.warnings).toEqual([]);
+          expect(parsed.results.map((r) => r.url)).toEqual([docsHit.url]);
+          expect(keyPageReads).toBe(2);
+          const swiftypeKeys = fetchSpy.mock.calls
+            .map(([input]) => String(input))
+            .filter((url) => url.startsWith(SWIFTYPE_URL_PREFIX))
+            .map((url) => new URL(url).searchParams.get("engine_key"));
+          expect(swiftypeKeys).toEqual(["StaleKey", "FreshKey"]);
+        },
+      );
 
       it("should give up after one retry when Swiftype keeps rejecting the key", async () => {
         setupAllSources({
@@ -564,9 +627,9 @@ describe("search-product-docs-handler.ts", () => {
         expect(body.query).toBe("flink");
         expect(body.page).toBe(1);
         expect(body.perPage).toBe(4);
-        expect(body.contentTypes).toEqual(
-          expect.arrayContaining(["documentation", "tutorial"]),
-        );
+        expect(body.contentTypes).toContain("tutorial");
+        // Served from the same docs.confluent.io engine that Swiftype already queries.
+        expect(body.contentTypes).not.toContain("documentation");
       });
 
       it("should send the expected query params to the Zendesk help center", async () => {

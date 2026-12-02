@@ -4,9 +4,14 @@ All notable changes to this MCP server will be documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- **`search-product-docs` ranking.** Results from the three sites are now merged by Reciprocal Rank Fusion instead of a fixed docs/developer/support quota, and developer.confluent.io hits are ordered by relevance score instead of by content type. The developer.confluent.io tutorials hub no longer shows up near the top of almost every search. The tool description now asks for a few keywords rather than a full question.
+
 ### Fixed
 
-- **`search-product-docs` (docs.confluent.io backend).** The Swiftype engine key is now read from docs.confluent.io at run time (cached per server, re-read once when Swiftype rejects it) instead of being hard-coded. The hard-coded key had been disabled on Swiftype's side, so every docs.confluent.io search failed with `Swiftype 402 Payment Required` and only developer.confluent.io and support.confluent.io hits came back ([#742](https://github.com/confluentinc/mcp-confluent/issues/742)).
+- **`search-product-docs` descriptions.** Numeric HTML entities (for example `&#x2F;`) are decoded, and icon glyphs from the docs site (for example U+F0C1) are removed.
+- **`search-product-docs` (docs.confluent.io backend).** The Swiftype engine key is now read from docs.confluent.io at run time (cached per server, re-read once when Swiftype rejects it) instead of being hard-coded. The hard-coded key had been disabled on Swiftype's side, so every docs.confluent.io search failed (Swiftype answers `402` or `404`) and only developer.confluent.io and support.confluent.io hits came back ([#742](https://github.com/confluentinc/mcp-confluent/issues/742)).
 
 ## 1.6.1
 

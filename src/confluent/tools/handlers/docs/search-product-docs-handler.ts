@@ -15,15 +15,16 @@ import { z } from "zod";
 // Swiftype engine key: a public, search-only key that every docs.confluent.io
 // page prints (`window.SWIFTYPE_CONFIG.engineKey`). Confluent changes it when
 // the docs site changes its Swiftype engine (the key hard-coded until 1.6.0
-// answers "402 Payment Required" since the engine behind it was disabled), so
+// is now rejected because the engine behind it was disabled), so
 // it is read from the docs search page at run time and cached for the life of
 // the server; the constant below is only the fallback when that page cannot
 // be read.
 const SWIFTYPE_FALLBACK_ENGINE_KEY = "VS5CWUJgxrS_i_xbvZSR";
 const SWIFTYPE_ENGINE_KEY_PAGE_URL = "https://docs.confluent.io/search.html";
 const SWIFTYPE_ENGINE_KEY_PATTERN = /engineKey\s*:\s*["']([A-Za-z0-9_-]+)["']/;
-// Statuses Swiftype answers with when the engine key is no longer valid.
-const SWIFTYPE_KEY_REJECTED_STATUSES = new Set([401, 402]);
+// Statuses Swiftype answers with when the engine key is no longer valid: 404
+// for an unknown or disabled key, 401/402 for a rejected one.
+const SWIFTYPE_KEY_REJECTED_STATUSES = new Set([401, 402, 404]);
 const SWIFTYPE_SEARCH_URL =
   "https://search-api.swiftype.com/api/v1/public/engines/search.json";
 const DEVELOPER_SEARCH_URL = "https://developer.confluent.io/api/search";
@@ -34,8 +35,9 @@ const ALLOWED_HOSTS = new Set([
   "developer.confluent.io",
   "support.confluent.io",
 ]);
+// No "documentation": the proxy serves it from the docs.confluent.io Swiftype
+// engine that searchSwiftype already queries, and it returns no hits.
 const DEVELOPER_CONTENT_TYPES = [
-  "documentation",
   "tutorial",
   "course",
   "article",
@@ -45,6 +47,8 @@ const DEVELOPER_CONTENT_TYPES = [
   "faq",
 ] as const;
 const DESCRIPTION_MAX_LENGTH = 300;
+// The usual Reciprocal Rank Fusion constant.
+const RRF_K = 60;
 const USER_AGENT = "mcp-confluent/search-product-docs";
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -65,7 +69,9 @@ const searchProductDocsArguments = z.object({
     .string()
     .trim()
     .min(1)
-    .describe("Keyword or phrase to search for in Confluent product docs."),
+    .describe(
+      "A few keywords to search for in Confluent product docs (e.g. materialized table).",
+    ),
   limit: z.coerce
     .number()
     .int()
@@ -90,28 +96,12 @@ export class SearchProductDocsHandler extends BaseToolHandler {
       ]);
 
     const warnings: string[] = [];
-    // Whichever backend pushes into a bucket first leads it.
-    // dev-proxy is curated, so its hits outrank Swiftype's; Swiftype fills gaps.
-    const all = [
-      ...extractResults(developerSettled, "developer.confluent.io", warnings),
-      ...extractResults(supportSettled, "support.confluent.io", warnings),
-      ...extractResults(docsSettled, "docs.confluent.io", warnings),
-    ];
-
-    // Bucket by URL hostname, not backend: Swiftype indexes *.confluent.io
-    // and dev-proxy returns docs URLs, so backend→bucket would starve slots.
-    const buckets: Record<Source, NormalizedResult[]> = {
-      "docs.confluent.io": [],
-      "developer.confluent.io": [],
-      "support.confluent.io": [],
-    };
-    for (const r of all) buckets[r.source].push(r);
-
-    const merged = interleaveAndDedupe(
+    // On equal fused scores the earlier list wins: Swiftype indexes all three sites.
+    const merged = fuseRankedLists(
       [
-        buckets["docs.confluent.io"],
-        buckets["developer.confluent.io"],
-        buckets["support.confluent.io"],
+        extractResults(docsSettled, "docs.confluent.io", warnings),
+        extractResults(developerSettled, "developer.confluent.io", warnings),
+        extractResults(supportSettled, "support.confluent.io", warnings),
       ],
       limit,
     );
@@ -245,24 +235,25 @@ export class SearchProductDocsHandler extends BaseToolHandler {
       },
       "developer.confluent.io /api/search",
     );
+    // The content types share one Swiftype engine, so their scores are comparable.
+    const items = DEVELOPER_CONTENT_TYPES.flatMap(
+      (contentType) => json[contentType]?.items ?? [],
+    ).sort((a, b) => (b._score ?? 0) - (a._score ?? 0));
     const results: NormalizedResult[] = [];
-    for (const contentType of DEVELOPER_CONTENT_TYPES) {
-      const items = json[contentType]?.items ?? [];
-      for (const item of items) {
-        const url = typeof item.url === "string" ? item.url : "";
-        const source = sourceForUrl(url);
-        if (source === null) continue;
-        results.push({
-          title: coerceTitle(item.title) ?? url,
-          url,
-          description: buildDescription(
-            item.highlight?.body,
-            item.description,
-            item.body,
-          ),
-          source,
-        });
-      }
+    for (const item of items) {
+      const url = typeof item.url === "string" ? item.url : "";
+      const source = sourceForUrl(url);
+      if (source === null) continue;
+      results.push({
+        title: coerceTitle(item.title) ?? url,
+        url,
+        description: buildDescription(
+          item.highlight?.body,
+          item.description,
+          item.body,
+        ),
+        source,
+      });
     }
     return results;
   }
@@ -301,7 +292,7 @@ export class SearchProductDocsHandler extends BaseToolHandler {
     return {
       name: ToolName.SEARCH_PRODUCT_DOCS,
       description:
-        "Search Confluent product documentation (docs.confluent.io, developer.confluent.io, support.confluent.io) by keyword.",
+        "Search Confluent product documentation (docs.confluent.io, developer.confluent.io, support.confluent.io) by keyword. The sources are keyword search engines: send a few keywords (e.g. consumer lag monitoring), not a full question.",
       inputSchema: searchProductDocsArguments.shape,
       annotations: READ_ONLY,
     };
@@ -326,6 +317,7 @@ interface SwiftypeResponse {
 interface DeveloperProxyItem {
   title?: string | string[];
   url?: string;
+  _score?: number;
   body?: string;
   description?: string;
   highlight?: { body?: string };
@@ -419,35 +411,29 @@ function extractResults(
   return [];
 }
 
-// Indices into [docs, developer, support]: docs and dev get 2× weight, support 1×.
-const PICKUP_PATTERN = [0, 1, 1, 0, 2] as const;
-
-/** Interleaves sources per PICKUP_PATTERN, dedupes by URL, stops at `limit`. */
-function interleaveAndDedupe(
-  sources: NormalizedResult[][],
+/**
+ * Merges ranked lists by Reciprocal Rank Fusion: a URL scores the sum of
+ * 1/(RRF_K + rank) over the lists that return it. It uses ranks only, because
+ * the sources' scores are on different scales and Zendesk has none.
+ */
+function fuseRankedLists(
+  lists: NormalizedResult[][],
   limit: number,
 ): NormalizedResult[] {
-  const seen = new Set<string>();
-  const out: NormalizedResult[] = [];
-  const indices = sources.map(() => 0);
-  let progressed = true;
-  while (out.length < limit && progressed) {
-    progressed = false;
-    for (const s of PICKUP_PATTERN) {
-      if (out.length >= limit) break;
-      const list = sources[s]!;
-      while (indices[s]! < list.length) {
-        const r = list[indices[s]!++]!;
-        progressed = true;
-        if (!seen.has(r.url)) {
-          seen.add(r.url);
-          out.push(r);
-          break;
-        }
-      }
+  const scores = new Map<string, number>();
+  const merged: NormalizedResult[] = [];
+  for (const list of lists) {
+    const seen = new Set<string>();
+    for (const r of list) {
+      if (seen.has(r.url)) continue;
+      seen.add(r.url);
+      if (!scores.has(r.url)) merged.push(r);
+      scores.set(r.url, (scores.get(r.url) ?? 0) + 1 / (RRF_K + seen.size));
     }
   }
-  return out;
+  return merged
+    .sort((a, b) => scores.get(b.url)! - scores.get(a.url)!)
+    .slice(0, limit);
 }
 
 function sourceForUrl(url: string): Source | null {
@@ -486,16 +472,26 @@ function buildDescription(...candidates: Array<string | undefined>): string {
 }
 
 function stripHtmlAndCollapse(html: string): string {
-  return html
-    .replaceAll(/<[^>]+>/g, " ")
-    .replaceAll("&nbsp;", " ")
-    .replaceAll("&amp;", "&")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&#39;", "'")
-    .replaceAll(/\s+/g, " ")
-    .trim();
+  return (
+    html
+      .replaceAll(/<[^>]+>/g, " ")
+      .replaceAll("&nbsp;", " ")
+      .replaceAll("&amp;", "&")
+      .replaceAll("&lt;", "<")
+      .replaceAll("&gt;", ">")
+      .replaceAll("&quot;", '"')
+      .replaceAll("&#39;", "'")
+      .replaceAll(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
+        String.fromCodePoint(Number.parseInt(hex, 16)),
+      )
+      .replaceAll(/&#(\d+);/g, (_, dec: string) =>
+        String.fromCodePoint(Number.parseInt(dec, 10)),
+      )
+      // Private-use icon glyphs, such as the Sphinx heading-link icon U+F0C1.
+      .replaceAll(/[\uE000-\uF8FF]/g, " ")
+      .replaceAll(/\s+/g, " ")
+      .trim()
+  );
 }
 
 function truncate(text: string, max: number): string {

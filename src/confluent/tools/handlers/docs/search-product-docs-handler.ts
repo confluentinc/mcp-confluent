@@ -482,16 +482,21 @@ function stripHtmlAndCollapse(html: string): string {
       .replaceAll("&quot;", '"')
       .replaceAll("&#39;", "'")
       .replaceAll(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
-        String.fromCodePoint(Number.parseInt(hex, 16)),
+        fromCodePointOrReplacement(Number.parseInt(hex, 16)),
       )
       .replaceAll(/&#(\d+);/g, (_, dec: string) =>
-        String.fromCodePoint(Number.parseInt(dec, 10)),
+        fromCodePointOrReplacement(Number.parseInt(dec, 10)),
       )
       // Private-use icon glyphs, such as the Sphinx heading-link icon U+F0C1.
       .replaceAll(/[\uE000-\uF8FF]/g, " ")
       .replaceAll(/\s+/g, " ")
       .trim()
   );
+}
+
+/** U+FFFD for values past U+10FFFF, where String.fromCodePoint throws. */
+function fromCodePointOrReplacement(codePoint: number): string {
+  return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : "\uFFFD";
 }
 
 function truncate(text: string, max: number): string {

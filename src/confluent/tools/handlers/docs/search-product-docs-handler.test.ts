@@ -365,6 +365,34 @@ describe("search-product-docs-handler.ts", () => {
         expect(parsed.results.map((r) => r.title)).toEqual(["Course", "Hub"]);
       });
 
+      it.each(["&#x110000;", "&#1114112;"])(
+        "should replace the out-of-range reference %s instead of dropping the backend",
+        async (entity) => {
+          setupAllSources({
+            swiftype: {
+              records: {
+                page: [
+                  {
+                    title: "T",
+                    url: "https://docs.confluent.io/t.html",
+                    highlight: { body: `bad ${entity} ref` },
+                  },
+                ],
+              },
+            },
+          });
+
+          const result = await handler.handle(runtime, { query: "x" });
+          const parsed = JSON.parse(getText(result)) as {
+            results: Array<{ description: string }>;
+            warnings: string[];
+          };
+
+          expect(parsed.warnings).toEqual([]);
+          expect(parsed.results[0]!.description).toBe("bad \uFFFD ref");
+        },
+      );
+
       it("should decode numeric entities and drop icon glyphs in descriptions", async () => {
         setupAllSources({
           swiftype: {

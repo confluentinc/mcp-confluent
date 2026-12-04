@@ -2,6 +2,19 @@
 
 All notable changes to this MCP server will be documented in this file.
 
+## 1.6.2
+
+### Changed
+
+- **`search-product-docs` ranking.** The three sites are merged by Reciprocal Rank Fusion instead of a fixed quota, and developer.confluent.io hits are ordered by score instead of content type. The tool description asks for a few keywords, not a full question.
+- **Updated** dependencies to pick up `pnpm audit` security fixes.
+- **Removed** unused package managers from the production Docker image.
+
+### Fixed
+
+- **`search-product-docs` descriptions.** Numeric HTML entities are decoded and docs-site icon glyphs are removed.
+- **`search-product-docs` docs.confluent.io results.** The Swiftype engine key is read from docs.confluent.io at run time instead of hard-coded. The old key was disabled, so docs.confluent.io returned no hits ([#742](https://github.com/confluentinc/mcp-confluent/issues/742)).
+
 ## 1.6.1
 
 ### Changed

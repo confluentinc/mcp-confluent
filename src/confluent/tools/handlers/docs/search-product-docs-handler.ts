@@ -12,18 +12,12 @@ import { logger } from "@src/logger.js";
 import type { ServerRuntime } from "@src/server-runtime.js";
 import { z } from "zod";
 
-// Swiftype engine key: a public, search-only key that every docs.confluent.io
-// page prints (`window.SWIFTYPE_CONFIG.engineKey`). Confluent changes it when
-// the docs site changes its Swiftype engine (the key hard-coded until 1.6.0
-// is now rejected because the engine behind it was disabled), so
-// it is read from the docs search page at run time and cached for the life of
-// the server; the constant below is only the fallback when that page cannot
-// be read.
+// Public search-only key printed on every docs page. It changes with the docs
+// site's Swiftype engine, so it is read at run time; this is the fallback.
 const SWIFTYPE_FALLBACK_ENGINE_KEY = "VS5CWUJgxrS_i_xbvZSR";
 const SWIFTYPE_ENGINE_KEY_PAGE_URL = "https://docs.confluent.io/search.html";
 const SWIFTYPE_ENGINE_KEY_PATTERN = /engineKey\s*:\s*["']([A-Za-z0-9_-]+)["']/;
-// Statuses Swiftype answers with when the engine key is no longer valid: 404
-// for an unknown or disabled key, 401/402 for a rejected one.
+// 404 for a disabled key, 401/402 for a rejected one.
 const SWIFTYPE_KEY_REJECTED_STATUSES = new Set([401, 402, 404]);
 const SWIFTYPE_SEARCH_URL =
   "https://search-api.swiftype.com/api/v1/public/engines/search.json";
@@ -35,8 +29,7 @@ const ALLOWED_HOSTS = new Set([
   "developer.confluent.io",
   "support.confluent.io",
 ]);
-// No "documentation": the proxy serves it from the docs.confluent.io Swiftype
-// engine that searchSwiftype already queries, and it returns no hits.
+// No "documentation": it returns no hits, and searchSwiftype covers those pages.
 const DEVELOPER_CONTENT_TYPES = [
   "tutorial",
   "course",
@@ -183,8 +176,7 @@ export class SearchProductDocsHandler extends BaseToolHandler {
         await this.resolveSwiftypeEngineKey(),
       );
     } catch (err) {
-      // The cached key no longer matches the docs site's engine: re-read the
-      // page and retry once. Any other failure surfaces as before.
+      // Stale cached key: re-read it and retry once.
       if (
         !(err instanceof SourceHttpError) ||
         !SWIFTYPE_KEY_REJECTED_STATUSES.has(err.status)
@@ -412,9 +404,8 @@ function extractResults(
 }
 
 /**
- * Merges ranked lists by Reciprocal Rank Fusion: a URL scores the sum of
- * 1/(RRF_K + rank) over the lists that return it. It uses ranks only, because
- * the sources' scores are on different scales and Zendesk has none.
+ * Reciprocal Rank Fusion: a URL scores the sum of 1/(RRF_K + rank) over the
+ * lists that return it. Ranks only: source scores are not comparable.
  */
 function fuseRankedLists(
   lists: NormalizedResult[][],
@@ -432,7 +423,7 @@ function fuseRankedLists(
     }
   }
   return merged
-    .sort((a, b) => scores.get(b.url)! - scores.get(a.url)!)
+    .toSorted((a, b) => scores.get(b.url)! - scores.get(a.url)!)
     .slice(0, limit);
 }
 

@@ -44,6 +44,11 @@ const DESCRIPTION_MAX_LENGTH = 300;
 const RRF_K = 60;
 const USER_AGENT = "mcp-confluent/search-product-docs";
 const REQUEST_TIMEOUT_MS = 10_000;
+// One limit for the whole docs.confluent.io search: room for a key page read
+// that times out plus one Swiftype call with the fallback key.
+const SWIFTYPE_SEARCH_TIMEOUT_MS = 15_000;
+// Re-read the key now and then, so a move to a new engine is picked up.
+const SWIFTYPE_KEY_TTL_MS = 60 * 60 * 1000;
 
 type Source =
   | "docs.confluent.io"
@@ -83,7 +88,11 @@ export class SearchProductDocsHandler extends BaseToolHandler {
 
     const [docsSettled, developerSettled, supportSettled] =
       await Promise.allSettled([
-        this.searchSwiftype(query, limit),
+        withDeadline(
+          this.searchSwiftype(query, limit),
+          SWIFTYPE_SEARCH_TIMEOUT_MS,
+          "Swiftype",
+        ),
         this.searchDeveloperProxy(query, limit),
         this.searchSupportZendesk(query, limit),
       ]);
@@ -112,37 +121,50 @@ export class SearchProductDocsHandler extends BaseToolHandler {
     );
   }
 
-  /** Engine key read from docs.confluent.io, cached for the life of the server. */
-  private swiftypeEngineKey: string | null = null;
+  /** Key read from the docs search page; the fallback key is never cached. */
+  private cachedEngineKey: { value: string; expiresAt: number } | null = null;
+  /** A page read in progress, shared by concurrent searches. */
+  private pendingEngineKeyRead: Promise<string | null> | null = null;
 
-  private async resolveSwiftypeEngineKey(refresh = false): Promise<string> {
-    if (this.swiftypeEngineKey !== null && !refresh) {
-      return this.swiftypeEngineKey;
+  /** Returns the cached key unless it expired or is the `rejected` one. */
+  private async resolveSwiftypeEngineKey(rejected?: string): Promise<string> {
+    const cached = this.cachedEngineKey;
+    if (cached && cached.value !== rejected && Date.now() < cached.expiresAt) {
+      return cached.value;
     }
+    this.pendingEngineKeyRead ??= this.readSwiftypeEngineKey().finally(() => {
+      this.pendingEngineKeyRead = null;
+    });
+    return (await this.pendingEngineKeyRead) ?? SWIFTYPE_FALLBACK_ENGINE_KEY;
+  }
+
+  /** Reads and caches the key from the docs search page; null if it cannot. */
+  private async readSwiftypeEngineKey(): Promise<string | null> {
     try {
       const html = await fetchSourceText(
         SWIFTYPE_ENGINE_KEY_PAGE_URL,
         { headers: { "user-agent": USER_AGENT, accept: "text/html" } },
         "docs.confluent.io search page",
       );
-      const match = SWIFTYPE_ENGINE_KEY_PATTERN.exec(html);
-      if (match?.[1]) {
-        this.swiftypeEngineKey = match[1];
-        return this.swiftypeEngineKey;
+      const key = SWIFTYPE_ENGINE_KEY_PATTERN.exec(html)?.[1];
+      if (key) {
+        this.cachedEngineKey = {
+          value: key,
+          expiresAt: Date.now() + SWIFTYPE_KEY_TTL_MS,
+        };
+        return key;
       }
       logger.warn(
         { url: SWIFTYPE_ENGINE_KEY_PAGE_URL },
         "search-product-docs: no Swiftype engine key on the docs search page, using the fallback key",
       );
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
       logger.warn(
-        { url: SWIFTYPE_ENGINE_KEY_PAGE_URL, reason },
+        { url: SWIFTYPE_ENGINE_KEY_PAGE_URL, err },
         "search-product-docs: could not read the docs search page, using the fallback key",
       );
     }
-    this.swiftypeEngineKey = SWIFTYPE_FALLBACK_ENGINE_KEY;
-    return this.swiftypeEngineKey;
+    return null;
   }
 
   private async querySwiftype(
@@ -168,26 +190,21 @@ export class SearchProductDocsHandler extends BaseToolHandler {
     query: string,
     limit: number,
   ): Promise<NormalizedResult[]> {
+    const key = await this.resolveSwiftypeEngineKey();
     let json: SwiftypeResponse;
     try {
-      json = await this.querySwiftype(
-        query,
-        limit,
-        await this.resolveSwiftypeEngineKey(),
-      );
+      json = await this.querySwiftype(query, limit, key);
     } catch (err) {
-      // Stale cached key: re-read it and retry once.
       if (
         !(err instanceof SourceHttpError) ||
         !SWIFTYPE_KEY_REJECTED_STATUSES.has(err.status)
       ) {
         throw err;
       }
-      json = await this.querySwiftype(
-        query,
-        limit,
-        await this.resolveSwiftypeEngineKey(true),
-      );
+      // Rejected key: re-read it, and retry once only if the key changed.
+      const freshKey = await this.resolveSwiftypeEngineKey(key);
+      if (freshKey === key) throw err;
+      json = await this.querySwiftype(query, limit, freshKey);
     }
     const hits = json.records?.page ?? [];
     return hits
@@ -388,6 +405,26 @@ async function fetchSource(
   return response;
 }
 
+/** Rejects with a labeled timeout when `promise` takes longer than `ms`. */
+async function withDeadline<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${label} timed out after ${ms}ms`)),
+      ms,
+    );
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function extractResults(
   settled: PromiseSettledResult<NormalizedResult[]>,
   source: Source,
@@ -462,21 +499,26 @@ function buildDescription(...candidates: Array<string | undefined>): string {
   return "";
 }
 
+const NAMED_ENTITIES: Record<string, string> = {
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+};
+
 function stripHtmlAndCollapse(html: string): string {
   return (
     html
       .replaceAll(/<[^>]+>/g, " ")
-      .replaceAll("&nbsp;", " ")
-      .replaceAll("&amp;", "&")
-      .replaceAll("&lt;", "<")
-      .replaceAll("&gt;", ">")
-      .replaceAll("&quot;", '"')
-      .replaceAll("&#39;", "'")
-      .replaceAll(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
-        fromCodePointOrReplacement(Number.parseInt(hex, 16)),
-      )
-      .replaceAll(/&#(\d+);/g, (_, dec: string) =>
-        fromCodePointOrReplacement(Number.parseInt(dec, 10)),
+      // One pass, so double-escaped text such as `&amp;lt;` is decoded once.
+      .replaceAll(
+        /&(?:#x([0-9a-f]+)|#(\d+)|(nbsp|amp|lt|gt|quot));/gi,
+        (match, hex?: string, dec?: string, name?: string) => {
+          if (hex) return decodeCodePoint(Number.parseInt(hex, 16));
+          if (dec) return decodeCodePoint(Number.parseInt(dec, 10));
+          return NAMED_ENTITIES[name!.toLowerCase()] ?? match;
+        },
       )
       // Private-use icon glyphs, such as the Sphinx heading-link icon U+F0C1.
       .replaceAll(/[\uE000-\uF8FF]/g, " ")
@@ -485,9 +527,13 @@ function stripHtmlAndCollapse(html: string): string {
   );
 }
 
-/** U+FFFD for values past U+10FFFF, where String.fromCodePoint throws. */
-function fromCodePointOrReplacement(codePoint: number): string {
-  return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : "\uFFFD";
+/** U+FFFD for zero, surrogates, and values past U+10FFFF, as HTML does. */
+function decodeCodePoint(codePoint: number): string {
+  const invalid =
+    codePoint === 0 ||
+    (codePoint >= 0xd800 && codePoint <= 0xdfff) ||
+    codePoint > 0x10ffff;
+  return invalid ? "\uFFFD" : String.fromCodePoint(codePoint);
 }
 
 function truncate(text: string, max: number): string {

@@ -3,7 +3,7 @@ import { SearchProductDocsHandler } from "@src/confluent/tools/handlers/docs/sea
 import { ToolName } from "@src/confluent/tools/tool-name.js";
 import { bareRuntime } from "@tests/factories/runtime.js";
 import { type MockedFetch, mockFetch } from "@tests/stubs/index.js";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const SWIFTYPE_URL_PREFIX = "https://search-api.swiftype.com/";
 const SWIFTYPE_KEY_PAGE_URL = "https://docs.confluent.io/search.html";
@@ -80,6 +80,19 @@ describe("search-product-docs-handler.ts", () => {
         }
         throw new Error(`Unexpected URL in test: ${url}`);
       });
+    }
+
+    function callsTo(urlPrefix: string): unknown[] {
+      return fetchSpy.mock.calls.filter(([input]) =>
+        String(input).startsWith(urlPrefix),
+      );
+    }
+
+    function swiftypeKeys(): Array<string | null> {
+      return fetchSpy.mock.calls
+        .map(([input]) => String(input))
+        .filter((url) => url.startsWith(SWIFTYPE_URL_PREFIX))
+        .map((url) => new URL(url).searchParams.get("engine_key"));
     }
 
     describe("getToolConfig()", () => {
@@ -365,8 +378,8 @@ describe("search-product-docs-handler.ts", () => {
         expect(parsed.results.map((r) => r.title)).toEqual(["Course", "Hub"]);
       });
 
-      it.each(["&#x110000;", "&#1114112;"])(
-        "should replace the out-of-range reference %s instead of dropping the backend",
+      it.each(["&#x110000;", "&#1114112;", "&#0;", "&#xD800;"])(
+        "should replace the invalid reference %s instead of dropping the backend",
         async (entity) => {
           setupAllSources({
             swiftype: {
@@ -392,6 +405,33 @@ describe("search-product-docs-handler.ts", () => {
           expect(parsed.results[0]!.description).toBe("bad \uFFFD ref");
         },
       );
+
+      it("should decode double-escaped text only once", async () => {
+        setupAllSources({
+          swiftype: {
+            records: {
+              page: [
+                {
+                  title: "T",
+                  url: "https://docs.confluent.io/t.html",
+                  highlight: {
+                    body: "&amp;lt;topic&amp;gt; and &amp;#x2F; stay escaped",
+                  },
+                },
+              ],
+            },
+          },
+        });
+
+        const result = await handler.handle(runtime, { query: "x" });
+        const parsed = JSON.parse(getText(result)) as {
+          results: Array<{ description: string }>;
+        };
+
+        expect(parsed.results[0]!.description).toBe(
+          "&lt;topic&gt; and &#x2F; stay escaped",
+        );
+      });
 
       it("should decode numeric entities and drop icon glyphs in descriptions", async () => {
         setupAllSources({
@@ -613,7 +653,7 @@ describe("search-product-docs-handler.ts", () => {
         },
       );
 
-      it("should give up after one retry when Swiftype keeps rejecting the key", async () => {
+      it("should not retry when the re-read page still prints the rejected key", async () => {
         setupAllSources({
           swiftype: { error: "API access for your account has been disabled." },
           swiftypeStatus: 402,
@@ -629,10 +669,101 @@ describe("search-product-docs-handler.ts", () => {
         expect(parsed.warnings[0]).toMatch(
           /^docs\.confluent\.io search failed: Swiftype 402/,
         );
-        const swiftypeCalls = fetchSpy.mock.calls.filter(([input]) =>
-          String(input).startsWith(SWIFTYPE_URL_PREFIX),
-        );
-        expect(swiftypeCalls).toHaveLength(2);
+        expect(callsTo(SWIFTYPE_URL_PREFIX)).toHaveLength(1);
+        expect(callsTo(SWIFTYPE_KEY_PAGE_URL)).toHaveLength(2);
+      });
+
+      it("should give up after one retry when the fresh key is rejected too", async () => {
+        let keyPageReads = 0;
+        fetchSpy.mockImplementation(async (input) => {
+          const url = String(input);
+          if (url === SWIFTYPE_KEY_PAGE_URL) {
+            keyPageReads += 1;
+            return htmlResponse(keyPageHtml(`Key${keyPageReads}`));
+          }
+          if (url.startsWith(SWIFTYPE_URL_PREFIX)) return jsonResponse({}, 404);
+          return jsonResponse({});
+        });
+
+        const result = await handler.handle(runtime, { query: "kafka" });
+
+        const parsed = JSON.parse(getText(result)) as { warnings: string[] };
+        expect(parsed.warnings[0]).toMatch(/Swiftype 404/);
+        expect(callsTo(SWIFTYPE_URL_PREFIX)).toHaveLength(2);
+      });
+
+      it("should not cache the fallback key, so the next search reads the page again", async () => {
+        let pageUp = false;
+        fetchSpy.mockImplementation(async (input) => {
+          const url = String(input);
+          if (url === SWIFTYPE_KEY_PAGE_URL) {
+            return pageUp
+              ? htmlResponse(keyPageHtml(TEST_ENGINE_KEY))
+              : htmlResponse("Service Unavailable", 503);
+          }
+          return jsonResponse({});
+        });
+
+        await handler.handle(runtime, { query: "kafka" });
+        pageUp = true;
+        await handler.handle(runtime, { query: "kafka" });
+
+        expect(callsTo(SWIFTYPE_KEY_PAGE_URL)).toHaveLength(2);
+        expect(swiftypeKeys().at(-1)).toBe(TEST_ENGINE_KEY);
+      });
+
+      it("should re-read the engine key once the cached one expires", async () => {
+        setupAllSources({});
+        const now = vi.spyOn(Date, "now").mockReturnValue(0);
+
+        await handler.handle(runtime, { query: "kafka" });
+        now.mockReturnValue(59 * 60 * 1000);
+        await handler.handle(runtime, { query: "kafka" });
+        expect(callsTo(SWIFTYPE_KEY_PAGE_URL)).toHaveLength(1);
+
+        now.mockReturnValue(61 * 60 * 1000);
+        await handler.handle(runtime, { query: "kafka" });
+        expect(callsTo(SWIFTYPE_KEY_PAGE_URL)).toHaveLength(2);
+      });
+
+      it("should share one key page read between concurrent searches", async () => {
+        setupAllSources({});
+
+        await Promise.all([
+          handler.handle(runtime, { query: "kafka" }),
+          handler.handle(runtime, { query: "flink" }),
+        ]);
+
+        expect(callsTo(SWIFTYPE_KEY_PAGE_URL)).toHaveLength(1);
+        expect(swiftypeKeys()).toEqual([TEST_ENGINE_KEY, TEST_ENGINE_KEY]);
+      });
+
+      describe("with a stalled docs search page", () => {
+        beforeEach(() => {
+          vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        });
+        afterEach(() => {
+          vi.useRealTimers();
+        });
+
+        it("should stop the whole docs.confluent.io search at its time limit", async () => {
+          fetchSpy.mockImplementation(async (input) => {
+            if (String(input) === SWIFTYPE_KEY_PAGE_URL) {
+              return new Promise<Response>(() => {});
+            }
+            return jsonResponse({});
+          });
+
+          const pending = handler.handle(runtime, { query: "kafka" });
+          await vi.advanceTimersByTimeAsync(15_000);
+          const parsed = JSON.parse(getText(await pending)) as {
+            warnings: string[];
+          };
+
+          expect(parsed.warnings).toEqual([
+            "docs.confluent.io search failed: Swiftype timed out after 15000ms",
+          ]);
+        });
       });
 
       it("should POST a JSON body to the developer.confluent.io search proxy", async () => {

@@ -4,9 +4,13 @@ All notable changes to this MCP server will be documented in this file.
 
 ## Unreleased
 
+## 1.6.2
+
 ### Changed
 
 - **`search-product-docs` ranking.** The three sites are merged by Reciprocal Rank Fusion instead of a fixed quota, and developer.confluent.io hits are ordered by score instead of content type. The tool description asks for a few keywords, not a full question.
+- **Updated** dependencies to pick up `pnpm audit` security fixes.
+- **Removed** unused package managers from the production Docker image.
 
 ### Fixed
 

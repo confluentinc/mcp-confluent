@@ -20,6 +20,7 @@ All notable changes to this MCP server will be documented in this file.
 ### Changed
 
 - **Updated** minimum nodejs version.
+- **Updated** `proxy-addr` transitive dependency from 2.0.7 to 2.0.8.
 
 ## 1.6.0
 

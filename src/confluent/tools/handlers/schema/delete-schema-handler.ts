@@ -74,6 +74,9 @@ export class DeleteSchemaHandler extends BaseToolHandler {
         );
       }
 
+      // The SDK client used by produce/consume caches subject registrations
+      // and doesn't see deletes made through the REST client.
+      clientManager.clearSchemaRegistrySdkCaches();
       logger.info(
         { subject, version, status: response?.status },
         "Successfully deleted schema version",
@@ -100,6 +103,7 @@ export class DeleteSchemaHandler extends BaseToolHandler {
       );
     }
 
+    clientManager.clearSchemaRegistrySdkCaches();
     logger.info(
       { subject, status: response?.status },
       "Successfully deleted subject",

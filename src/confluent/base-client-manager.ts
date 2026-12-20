@@ -250,6 +250,21 @@ export abstract class BaseClientManager
   }
 
   /**
+   * Drops everything the cached Schema Registry SDK client remembers about
+   * subjects, ids and versions. Call it after changing the registry through
+   * the REST client (for example `delete-schema`), so the next serialize or
+   * lookup through the SDK client asks the registry again instead of reusing
+   * a deleted registration.
+   *
+   * Only the direct connection keeps a long-lived SDK client. Under OAuth the
+   * client is built per call, so nothing is cached and this is a no-op. The
+   * client is not created just to be cleared.
+   */
+  clearSchemaRegistrySdkCaches(): void {
+    this.schemaRegistryClient.peek()?.clearCaches();
+  }
+
+  /**
    * Environment-aware Schema Registry SDK client accessor. Under direct, the
    * arg is ignored and the existing single-instance Lazy is returned. Under
    * OAuth, `envId` (`env-...`) is required; the SR cluster (`lsrc-...`) is

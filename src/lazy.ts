@@ -46,6 +46,14 @@ export class Lazy<T> {
   }
 
   /**
+   * Returns the instance if it has already been built, without building it.
+   * @returns The cached value, or `undefined` if `get()` hasn't built it yet
+   */
+  peek(): T | undefined {
+    return this.instance;
+  }
+
+  /**
    * Closes and cleans up the lazy-loaded instance if it exists.
    * If a closeHandler was provided, it will be called with the instance.
    * The instance is set to undefined after cleanup.

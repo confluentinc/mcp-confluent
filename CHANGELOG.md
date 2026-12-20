@@ -4,6 +4,10 @@ All notable changes to this MCP server will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- **`delete-schema` left stale registrations in the Schema Registry client cache.** After a delete, `produce-message` could still use the deleted subject's schema id and skip re-registering it until the server restarted. The cached client is now cleared after every successful delete ([#753](https://github.com/confluentinc/mcp-confluent/issues/753)).
+
 ## 1.6.2
 
 ### Changed

@@ -173,6 +173,61 @@ describe("delete-schema-handler.ts", () => {
         );
       });
 
+      it("should clear the cached SDK client's subject caches after a whole-subject delete", async () => {
+        const clientManager = getMockedClientManager();
+        const sr = getMockedRestClient();
+        sr.DELETE.mockResolvedValue({
+          response: { status: 200 } as Response,
+          data: [1],
+        });
+        clientManager.getSchemaRegistryRestClient.mockResolvedValue(sr);
+
+        await assertHandleCase({
+          handler,
+          runtime: runtimeWithDecoy(
+            SR_CONN,
+            DEFAULT_CONNECTION_ID,
+            clientManager,
+          ),
+          args: { subject: "my-subject", permanent: true },
+          outcome: { resolves: 'Successfully deleted subject "my-subject"' },
+          clientManager,
+        });
+
+        expect(
+          clientManager.clearSchemaRegistrySdkCaches,
+        ).toHaveBeenCalledOnce();
+      });
+
+      it("should clear the cached SDK client's subject caches after a version delete", async () => {
+        const clientManager = getMockedClientManager();
+        const sr = getMockedRestClient();
+        sr.DELETE.mockResolvedValue({
+          response: { status: 200 } as Response,
+          data: 1,
+        });
+        clientManager.getSchemaRegistryRestClient.mockResolvedValue(sr);
+
+        await assertHandleCase({
+          handler,
+          runtime: runtimeWithDecoy(
+            SR_CONN,
+            DEFAULT_CONNECTION_ID,
+            clientManager,
+          ),
+          args: { subject: "my-subject", version: "latest" },
+          outcome: {
+            resolves:
+              'Successfully deleted version latest of subject "my-subject"',
+          },
+          clientManager,
+        });
+
+        expect(
+          clientManager.clearSchemaRegistrySdkCaches,
+        ).toHaveBeenCalledOnce();
+      });
+
       it("should return an isError response when the REST DELETE returns an error payload", async () => {
         const clientManager = getMockedClientManager();
         const sr = getMockedRestClient();
@@ -196,6 +251,10 @@ describe("delete-schema-handler.ts", () => {
           },
           clientManager,
         });
+
+        expect(
+          clientManager.clearSchemaRegistrySdkCaches,
+        ).not.toHaveBeenCalled();
       });
     });
   });

@@ -5,7 +5,7 @@ import {
   type DirectClientManagerConfig,
 } from "@src/confluent/direct-client-manager.js";
 import type { ConfluentAuth } from "@src/confluent/middleware.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const apiKeyAuth: ConfluentAuth = {
   apiKey: "k",
@@ -263,6 +263,36 @@ describe("base-client-manager.ts", () => {
         );
         expect(() => cm.getSchemaRegistryClient()).toThrow(
           "Schema Registry OAuth authentication requires the cluster-aware accessor",
+        );
+      });
+    });
+
+    describe("clearSchemaRegistrySdkCaches()", () => {
+      const url = "https://psrc-abc.us-east-1.aws.confluent.cloud";
+
+      it("should clear the caches of an already-built SchemaRegistryClient", () => {
+        const cm = new DirectClientManager(
+          buildConfig({
+            endpoints: { schemaRegistry: url },
+            auth: { schemaRegistry: { apiKey: "k", apiSecret: "s" } },
+          }),
+        );
+        const client = cm.getSchemaRegistryClient();
+        const clearCaches = vi.spyOn(client, "clearCaches");
+
+        cm.clearSchemaRegistrySdkCaches();
+
+        expect(clearCaches).toHaveBeenCalledOnce();
+      });
+
+      it("should not build a SchemaRegistryClient when none exists yet", () => {
+        // No endpoint: building the client would throw, so a no-op proves
+        // the client isn't created just to be cleared.
+        const cm = new DirectClientManager(buildConfig());
+
+        expect(() => cm.clearSchemaRegistrySdkCaches()).not.toThrow();
+        expect(() => cm.getSchemaRegistryClient()).toThrow(
+          "Schema Registry endpoint not configured",
         );
       });
     });

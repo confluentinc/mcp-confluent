@@ -93,6 +93,35 @@ describe("Lazy", () => {
   });
 });
 
+describe("Lazy.peek()", () => {
+  it("should return undefined without invoking the supplier before get()", () => {
+    const supplier = vi.fn(() => ({ id: 1 }));
+    const lazy = new Lazy(supplier);
+
+    expect(lazy.peek()).toBeUndefined();
+    expect(supplier).not.toHaveBeenCalled();
+  });
+
+  it("should return the cached instance after get() without rebuilding it", () => {
+    const supplier = vi.fn(() => ({ id: 1 }));
+    const lazy = new Lazy(supplier);
+
+    const built = lazy.get();
+
+    expect(lazy.peek()).toBe(built);
+    expect(supplier).toHaveBeenCalledOnce();
+  });
+
+  it("should return undefined again after close()", () => {
+    const lazy = new Lazy(() => ({ id: 1 }));
+
+    lazy.get();
+    lazy.close();
+
+    expect(lazy.peek()).toBeUndefined();
+  });
+});
+
 describe("AsyncLazy", () => {
   it("should invoke the supplier exactly once across repeated awaited get() calls", async () => {
     const supplier = vi.fn(async () => ({ id: 1 }));
